@@ -1,3 +1,4 @@
+
 import { getLogger, silentLogger } from '@/lib/logger'
 
 /**
@@ -8,6 +9,10 @@ export function float32ToWav(
   samples: Float32Array,
   sampleRate: number
 ): ArrayBuffer {
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0) {
+    throw new Error('Invalid audio sample rate')
+  }
+
   const numChannels = 1
   const bitsPerSample = 16
   const blockAlign = numChannels * (bitsPerSample / 8)
@@ -17,16 +22,17 @@ export function float32ToWav(
   const view = new DataView(buffer)
 
   function writeStr(offset: number, s: string) {
-    for (let i = 0; i < s.length; i++)
+    for (let i = 0; i < s.length; i++) {
       view.setUint8(offset + i, s.charCodeAt(i))
+    }
   }
 
   writeStr(0, 'RIFF')
   view.setUint32(4, 36 + dataSize, true)
   writeStr(8, 'WAVE')
   writeStr(12, 'fmt ')
-  view.setUint32(16, 16, true) // PCM chunk size
-  view.setUint16(20, 1, true) // PCM format
+  view.setUint32(16, 16, true)
+  view.setUint16(20, 1, true)
   view.setUint16(22, numChannels, true)
   view.setUint32(24, sampleRate, true)
   view.setUint32(28, byteRate, true)
@@ -36,9 +42,17 @@ export function float32ToWav(
   view.setUint32(40, dataSize, true)
 
   let offset = 44
+
   for (let i = 0; i < samples.length; i++) {
-    const s = Math.max(-1, Math.min(1, samples[i]))
-    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true)
+    const sample = Number.isFinite(samples[i]) ? samples[i] : 0
+    const clamped = Math.max(-1, Math.min(1, sample))
+
+    view.setInt16(
+      offset,
+      clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff,
+      true
+    )
+
     offset += 2
   }
 
@@ -51,14 +65,14 @@ export interface AudioQueue {
 }
 
 const ENABLE_CONVERSATION_AUDIO_DEBUG_LOGS = false
+
 const audioQueueLogger = ENABLE_CONVERSATION_AUDIO_DEBUG_LOGS
   ? getLogger('audio-queue')
   : silentLogger
 
 /**
  * Creates a gapless audio playback queue backed by the Web Audio API.
- * Each ArrayBuffer is decoded (MP3/WAV/OGG accepted) and scheduled to play
- * immediately after the previous chunk, avoiding gaps between TTS segments.
+ * Each ArrayBuffer is decoded and scheduled in order.
  *
  * The AudioContext must be created during a user gesture to satisfy browser
  * autoplay policies.
@@ -67,20 +81,18 @@ export function createAudioQueue(
   ctx: AudioContext,
   onIdle?: () => void
 ): AudioQueue {
-  // nextTime tracks when the next chunk should start (in AudioContext time).
-  // Using a closure variable (not module-level) so multiple instances are safe.
   let nextTime = 0
   let generation = 0
+
   const sources: AudioBufferSourceNode[] = []
   const fallbackAudios = new Map<HTMLAudioElement, () => void>()
+
   let resolveSourcesDrained: (() => void) | null = null
   const pendingChunks: ArrayBuffer[] = []
+
   let draining = false
-  // Serialize decoding+scheduling so that chunks are always played in the
-  // exact order they were enqueued, regardless of how long decodeAudioData
-  // takes for each chunk. Without this, a short chunk 2 could decode faster
-  // than chunk 1 and get scheduled first, causing out-of-order playback.
   let chain: Promise<void> = Promise.resolve()
+
   let lastDecodeFailTs = 0
   let lastScheduleFailTs = 0
   let chunkSeq = 0
@@ -101,16 +113,17 @@ export function createAudioQueue(
     generationToken: number,
     chunkId: number
   ): Promise<void> {
-    if (generationToken !== generation) return
-    if (ctx.state === 'closed') return
+    if (generationToken !== generation || ctx.state === 'closed') return
 
     if (ctx.state === 'suspended') {
       audioQueueLogger.warn('resuming suspended audio context', {
         chunkId,
         generationToken,
       })
+
       try {
         await ctx.resume()
+
         audioQueueLogger.warn('audio context resumed', {
           chunkId,
           state: ctx.state,
@@ -120,13 +133,16 @@ export function createAudioQueue(
           chunkId,
           state: ctx.state,
         })
-        // Context may still be unusable in constrained browsers; fallback keeps us moving.
       }
     }
 
+    if (generationToken !== generation || ctx.state === 'closed') return
+
     let decoded: AudioBuffer
+
     try {
       decoded = await ctx.decodeAudioData(arrayBuffer.slice(0))
+
       audioQueueLogger.warn('decoded TTS chunk', {
         chunkId,
         bytes: arrayBuffer.byteLength,
@@ -135,15 +151,20 @@ export function createAudioQueue(
         channels: decoded.numberOfChannels,
       })
     } catch (error) {
+      if (generationToken !== generation) return
+
       const now = Date.now()
+
       if (now - lastDecodeFailTs > 5000) {
         audioQueueLogger.warn('decode failed for TTS chunk', {
           chunkId,
           bytes: arrayBuffer.byteLength,
           error: error instanceof Error ? error.message : String(error),
         })
+
         lastDecodeFailTs = now
       }
+
       await _fallbackPlay(arrayBuffer.slice(0), generationToken, chunkId)
       return
     }
@@ -151,6 +172,7 @@ export function createAudioQueue(
     if (generationToken !== generation) return
 
     let source: AudioBufferSourceNode
+
     try {
       source = ctx.createBufferSource()
       source.buffer = decoded
@@ -161,8 +183,40 @@ export function createAudioQueue(
 
     const now = ctx.currentTime
     const startAt = Math.max(now + 0.005, nextTime)
+
+    source.onended = () => {
+      const idx = sources.indexOf(source)
+
+      if (idx !== -1) {
+        sources.splice(idx, 1)
+      }
+
+      try {
+        source.disconnect()
+      } catch {
+        // Already disconnected.
+      }
+
+      if (generationToken === generation) {
+        if (sources.length === 0) {
+          resolveSourcesDrained?.()
+          resolveSourcesDrained = null
+        }
+
+        audioQueueLogger.warn('TTS chunk playback ended', {
+          chunkId,
+          remainingSources: sources.length,
+        })
+
+        notifyIdle()
+      }
+    }
+
+    sources.push(source)
+
     try {
       source.start(startAt)
+
       audioQueueLogger.warn('scheduled TTS chunk playback', {
         chunkId,
         startAt,
@@ -171,14 +225,34 @@ export function createAudioQueue(
         durationMs: Math.round(decoded.duration * 1000),
       })
     } catch (error) {
-      const now = Date.now()
-      if (now - lastScheduleFailTs > 5000) {
+      const idx = sources.indexOf(source)
+
+      if (idx !== -1) {
+        sources.splice(idx, 1)
+      }
+
+      try {
+        source.disconnect()
+      } catch {
+        // Ignore cleanup errors.
+      }
+
+      const timestamp = Date.now()
+
+      if (timestamp - lastScheduleFailTs > 5000) {
         audioQueueLogger.warn('failed to schedule TTS chunk playback', {
           chunkId,
           error: error instanceof Error ? error.message : String(error),
         })
-        lastScheduleFailTs = now
+
+        lastScheduleFailTs = timestamp
       }
+
+      if (sources.length === 0) {
+        resolveSourcesDrained?.()
+        resolveSourcesDrained = null
+      }
+
       return
     }
 
@@ -186,27 +260,13 @@ export function createAudioQueue(
       try {
         source.stop(0)
       } catch {
-        // ignore
+        // Already stopped.
       }
+
       return
     }
-    nextTime = startAt + decoded.duration
 
-    sources.push(source)
-    source.onended = () => {
-      if (generationToken !== generation) return
-      const idx = sources.indexOf(source)
-      if (idx !== -1) sources.splice(idx, 1)
-      if (sources.length === 0) {
-        resolveSourcesDrained?.()
-        resolveSourcesDrained = null
-      }
-      audioQueueLogger.warn('TTS chunk playback ended', {
-        chunkId,
-        remainingSources: sources.length,
-      })
-      notifyIdle()
-    }
+    nextTime = startAt + decoded.duration
   }
 
   async function _fallbackPlay(
@@ -216,45 +276,70 @@ export function createAudioQueue(
   ): Promise<void> {
     if (generationToken !== generation) return
 
-    // Decoding is serialized, but earlier Web Audio sources can still be playing.
     if (sources.length > 0) {
       await new Promise<void>((resolve) => {
         resolveSourcesDrained = resolve
       })
+
       if (generationToken !== generation) return
     }
 
     const header = new DataView(arrayBuffer)
+
     const isWav =
       header.byteLength >= 12 &&
-      header.getUint32(0) === 0x52494646 && // RIFF
-      header.getUint32(8) === 0x57415645 // WAVE
+      header.getUint32(0) === 0x52494646 &&
+      header.getUint32(8) === 0x57415645
+
+    const isOgg =
+      header.byteLength >= 4 &&
+      header.getUint32(0) === 0x4f676753
+
+    const mimeType = isWav
+      ? 'audio/wav'
+      : isOgg
+        ? 'audio/ogg'
+        : 'audio/mpeg'
+
     const blob = new Blob([arrayBuffer], {
-      type: isWav ? 'audio/wav' : 'audio/mpeg',
+      type: mimeType,
     })
+
     const url = URL.createObjectURL(blob)
     const audio = new Audio(url)
+
     audioQueueLogger.warn('using HTMLAudio fallback for TTS chunk', {
       chunkId,
       bytes: arrayBuffer.byteLength,
+      mimeType,
     })
 
     await new Promise<void>((resolve) => {
       let finished = false
+
       const done = () => {
         if (finished) return
+
         finished = true
+
         audio.removeEventListener('ended', done)
         audio.removeEventListener('error', done)
+
         URL.revokeObjectURL(url)
         fallbackAudios.delete(audio)
-        if (generationToken === generation) notifyIdle()
+
+        if (generationToken === generation) {
+          notifyIdle()
+        }
+
         resolve()
       }
 
       fallbackAudios.set(audio, done)
+
       audio.addEventListener('ended', done)
       audio.addEventListener('error', done)
+
       void audio
         .play()
         .then(() => {
@@ -267,6 +352,7 @@ export function createAudioQueue(
             chunkId,
             error: error instanceof Error ? error.message : String(error),
           })
+
           done()
         })
     })
@@ -274,10 +360,16 @@ export function createAudioQueue(
 
   async function _drain(generationToken: number): Promise<void> {
     try {
-      while (generationToken === generation && pendingChunks.length) {
+      while (
+        generationToken === generation &&
+        pendingChunks.length > 0
+      ) {
         const nextChunk = pendingChunks.shift()
+
         if (!nextChunk) break
+
         const chunkId = ++chunkSeq
+
         audioQueueLogger.warn('draining queued TTS chunk', {
           chunkId,
           generationToken,
@@ -285,10 +377,11 @@ export function createAudioQueue(
           bytes: nextChunk.byteLength,
           ctxState: ctx.state,
         })
+
         await _decode(nextChunk, generationToken, chunkId)
       }
     } finally {
-      if (generationToken === generation && pendingChunks.length === 0) {
+      if (generationToken === generation) {
         draining = false
         notifyIdle()
       }
@@ -296,8 +389,20 @@ export function createAudioQueue(
   }
 
   function enqueue(arrayBuffer: ArrayBuffer): Promise<void> {
+    if (ctx.state === 'closed') {
+      audioQueueLogger.warn('cannot enqueue audio: context is closed')
+      return Promise.resolve()
+    }
+
+    if (arrayBuffer.byteLength === 0) {
+      audioQueueLogger.warn('ignoring empty TTS audio chunk')
+      return Promise.resolve()
+    }
+
     const generationToken = generation
+
     pendingChunks.push(arrayBuffer)
+
     audioQueueLogger.warn('queued TTS chunk for playback', {
       generationToken,
       bytes: arrayBuffer.byteLength,
@@ -305,22 +410,38 @@ export function createAudioQueue(
       draining,
       ctxState: ctx.state,
     })
+
     if (!draining) {
       draining = true
-      chain = chain.then(() => _drain(generationToken)).catch(() => {})
+
+      chain = chain
+        .then(() => _drain(generationToken))
+        .catch((error) => {
+          audioQueueLogger.error('audio queue drain failed', {
+            error: error instanceof Error ? error.message : String(error),
+          })
+
+          if (generationToken === generation) {
+            draining = false
+            notifyIdle()
+          }
+        })
     }
+
     return chain
   }
 
   function cancel(): void {
     generation += 1
+
     audioQueueLogger.warn('cancel called on audio queue', {
       generation,
       activeSources: sources.length,
       fallbackAudios: fallbackAudios.size,
       pendingChunks: pendingChunks.length,
     })
-    if (pendingChunks.length) {
+
+    if (pendingChunks.length > 0) {
       audioQueueLogger.warn(
         'canceling playback and dropping queued TTS chunks',
         {
@@ -328,32 +449,51 @@ export function createAudioQueue(
         }
       )
     }
+
     pendingChunks.length = 0
-    for (const s of sources) {
+
+    for (const source of sources) {
+      source.onended = null
+
       try {
-        s.stop(0)
+        source.stop(0)
       } catch {
-        // already stopped — ignore
+        // Already stopped.
+      }
+
+      try {
+        source.disconnect()
+      } catch {
+        // Ignore cleanup errors.
       }
     }
+
+    sources.length = 0
+
     for (const [audio, finish] of fallbackAudios) {
       try {
         audio.pause()
-        audio.src = ''
+        audio.removeAttribute('src')
+        audio.load()
       } catch {
-        // ignore
+        // Ignore cleanup errors.
       } finally {
         finish()
       }
     }
-    sources.length = 0
+
     resolveSourcesDrained?.()
     resolveSourcesDrained = null
+
     nextTime = 0
     draining = false
     chain = Promise.resolve()
+
     notifyIdle()
   }
 
-  return { enqueue, cancel }
+  return {
+    enqueue,
+    cancel,
+  }
 }
