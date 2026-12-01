@@ -1,9 +1,11 @@
-name: PR checks (develop)
+
+name: PR checks (main)
 
 on:
+  workflow_dispatch:
   pull_request:
     branches:
-      - develop
+      - main
     types:
       - opened
       - synchronize
