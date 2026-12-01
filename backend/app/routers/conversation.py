@@ -6,7 +6,6 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
-from jwt.exceptions import PyJWTError
 from pydantic import BaseModel
 from redis.asyncio import Redis
 from sqlalchemy import select
@@ -120,7 +119,7 @@ class ConversationWarmupRequest(BaseModel):
 def _make_silence_wav(duration_ms: int = 100, sample_rate: int = 16000) -> bytes:
     """Return a minimal valid PCM WAV with silence (for STT warmup)."""
     num_samples = sample_rate * duration_ms // 1000
-    data = b"\x00" * (num_samples * 2)  # 16-bit mono
+    data = b"\x00" * (num_samples * 2)
     byte_rate = sample_rate * 2
     header = struct.pack(
         "<4sI4s4sIHHIIHH4sI",
@@ -184,13 +183,9 @@ async def conversation_warmup(
 
 async def _warmup_tts(tts_service: object) -> None:
     try:
-        # OpenAI TTS warmup is just a lightweight model check; calling health
-        # avoids a full synthesis request during session start.
         if hasattr(tts_service, "model"):
             await tts_service.health()  # type: ignore[union-attr]
         else:
-            # Local Kokoro benefits from a real synthesis once to warm model
-            # caches on first use.
             await tts_service.synthesize("ready")  # type: ignore[union-attr]
         logger.info("[warmup] TTS ready")
     except Exception as exc:
@@ -215,14 +210,13 @@ async def _warmup_stt(stt_service: object) -> None:
 async def conversation_ws(
     websocket: WebSocket,
 ) -> None:
-    # --- Accept first, then authenticate via first JSON message ---
     await websocket.accept()
 
     initial_context_raw: list | None = None
     try:
         auth_msg = await asyncio.wait_for(websocket.receive_json(), timeout=10.0)
         token = auth_msg.get("token", "")
-        initial_context_raw = auth_msg.get("context")  # optional chat history
+        initial_context_raw = auth_msg.get("context")
         voice_pref: str = auth_msg.get("voice", "") or ""
         voice_trial_token: str | None = auth_msg.get("voice_trial_token")
         target_language_from_client: str | None = auth_msg.get("target_language")
@@ -231,20 +225,20 @@ async def conversation_ws(
         grammar_practice_id_raw = auth_msg.get("grammar_practice_session_id")
         has_grammar_practice = "grammar_practice_session_id" in auth_msg
         has_situation_practice = "situation_id" in auth_msg or "situation_study_plan_id" in auth_msg
-        client_conversation_id_raw = auth_msg.get(
-            "conversation_id"
-        )  # optional: reserved for future API use
+        client_conversation_id_raw = auth_msg.get("conversation_id")
+
         if settings.TTS_PROVIDER in {"openai", "gemini"}:
             if not isinstance(voice_pref, str) or voice_pref not in CLOUD_TTS_VOICES:
                 voice_pref = ""
         else:
-            voice_pref = ""  # local TTS ignores voice param
+            voice_pref = ""
+
         payload = decode_access_token(token)
         user_id = int(payload["sub"])
+
     except WebSocketDisconnect:
-        # The client may replace an unauthenticated socket after a slow handshake.
         return
-    except TimeoutError, PyJWTError, KeyError, ValueError, Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001
         logger.warning("[conversation] Auth failed — closing WS 1008")
         await websocket.send_json(
             {"type": "error", "code": "auth_failed", "message": "Authentication failed"}
@@ -262,7 +256,6 @@ async def conversation_ws(
             await websocket.close(code=1008)
             return
 
-        # Check maintenance mode
         try:
             async with _redis_client() as redis_check:
                 maintenance = await redis_check.get(MAINTENANCE_KEY)
@@ -281,9 +274,8 @@ async def conversation_ws(
                 await websocket.close(code=1013)
                 return
         except Exception:
-            pass  # Redis failure → allow through
+            pass
 
-        # Situations are server-selected sources, validated before any quota or demo claim.
         situation_practice = None
         if has_situation_practice:
             if not (has_lesson_practice or has_grammar_practice or "voice_trial_token" in auth_msg):
@@ -303,6 +295,7 @@ async def conversation_ws(
             and not is_subscribed(user, settings.STRIPE_ENABLED)
             and not is_freemium_trial_active(user.freemium_trial_ends_at)
         )
+
         if freemium_situation:
             situation_failure: dict[str, str | int] | None = None
             try:
@@ -317,6 +310,7 @@ async def conversation_ws(
             except Exception:
                 logger.exception("[conversation] Situation quota unavailable — blocking")
                 situation_failure = {"reason": "freemium_unavailable"}
+
             if situation_failure is not None:
                 await websocket.send_json(
                     {
@@ -329,7 +323,6 @@ async def conversation_ws(
                 await websocket.close(code=1008)
                 return
 
-        # Check subscription, freemium trial, freemium voice quota, or assessment voice trial.
         allowed = False
         voice_trial = None
         freemium_ok = False
@@ -338,6 +331,7 @@ async def conversation_ws(
             "reason": "freemium_unavailable",
             "feature": "voice",
         }
+
         try:
             async with _redis_client() as redis_access:
                 (
@@ -353,6 +347,7 @@ async def conversation_ws(
             logger.exception(
                 "[conversation] Redis unavailable during voice access check — blocking"
             )
+
         if not allowed:
             logger.info(
                 "[conversation] User %s has no active subscription — closing WS 1008",
@@ -369,9 +364,9 @@ async def conversation_ws(
             await websocket.close(code=1008)
             return
 
-        # --- Guard: TTS and STT must be enabled ---
         tts_service = getattr(websocket.app.state, "tts_service", None)
         stt_service = getattr(websocket.app.state, "stt_service", None)
+
         if tts_service is None or stt_service is None:
             logger.warning("[conversation] TTS or STT disabled — rejecting WS for user %s", user_id)
             await websocket.send_json(
@@ -384,11 +379,11 @@ async def conversation_ws(
             await websocket.close(code=1011)
             return
 
-        # --- CEFR level and target language from active StudyPlan ---
         from app.services.user_language_service import get_active_language
 
         lesson_practice = None
         grammar_practice = None
+
         if has_grammar_practice:
             grammar_practice_id = None
             if isinstance(grammar_practice_id_raw, str) and not has_lesson_practice:
@@ -396,23 +391,28 @@ async def conversation_ws(
                     grammar_practice_id = str(UUID(grammar_practice_id_raw))
                 except ValueError:
                     pass
+
             if grammar_practice_id is not None:
                 grammar_practice = await load_grammar_voice_practice(
                     db, user_id, grammar_practice_id
                 )
+
             if grammar_practice is None:
                 await websocket.send_json({"type": "error", "code": "grammar_practice_unavailable"})
                 await websocket.close(code=1008)
                 return
+
         if has_lesson_practice:
             if type(lesson_id_raw) is int and 1 <= lesson_id_raw <= 2_147_483_647:
                 lesson_practice = await load_lesson_voice_practice(db, user_id, lesson_id_raw)
+
             if lesson_practice is None:
                 await websocket.send_json({"type": "error", "code": "lesson_practice_unavailable"})
                 await websocket.close(code=1008)
                 return
 
         plan: StudyPlan | None = None
+
         if lesson_practice:
             plan = lesson_practice.plan
         elif grammar_practice:
@@ -434,7 +434,6 @@ async def conversation_ws(
                 await websocket.close(code=1008)
                 return
 
-            # Resolve only this language; another active track must not supply its plan or level.
             plan_result = await db.execute(
                 select(StudyPlan)
                 .join(UserLanguage, StudyPlan.user_language_id == UserLanguage.id)
@@ -459,12 +458,14 @@ async def conversation_ws(
 
         if plan:
             target_language = plan.target_language
+
         cefr_level = plan.cefr_level if plan else "A2"
+
         if grammar_practice:
             cefr_level = grammar_practice.session.learner_level
+
         study_plan_id_for_conv = plan.id if plan else None
 
-        # Read user settings before session closes to avoid DetachedInstanceError
         max_duration = (
             voice_trial.duration_seconds if voice_trial else user.conversation_max_duration
         )
@@ -478,8 +479,8 @@ async def conversation_ws(
         weekly_minutes_limit = user.conversation_weekly_minutes
         monthly_tokens_limit = user.monthly_tokens_limit
 
-    # Validate and sanitize optional chat context passed from the tutor chat
     valid_context: list[dict] | None = None
+
     if not (lesson_practice or grammar_practice or situation_practice) and isinstance(
         initial_context_raw, list
     ):
@@ -491,10 +492,10 @@ async def conversation_ws(
             and isinstance(m.get("content"), str)
             and m["content"].strip()
         ]
+
         if sanitized:
             valid_context = sanitized
 
-    # --- Quota checks ---
     async with _redis_client() as redis:
         try:
             quota = await check_all_quotas(
@@ -506,6 +507,7 @@ async def conversation_ws(
                 weekly_sessions_limit,
                 max_duration,
             )
+
             if quota.error_code is not None:
                 logger.info(
                     "[conversation] Quota exceeded — user=%s code=%s msg=%s",
@@ -518,6 +520,7 @@ async def conversation_ws(
                 )
                 await websocket.close(code=quota.close_code)  # type: ignore[arg-type]
                 return
+
         except Exception as exc:
             logger.error("[conversation] Quota check failed: %s", exc)
             raise
@@ -536,6 +539,7 @@ async def conversation_ws(
                     except Exception:
                         await db_trial.rollback()
                         raise
+
             except Exception as exc:
                 logger.error("[conversation] Failed to consume voice trial: %s", exc)
                 await websocket.send_json(
@@ -548,22 +552,17 @@ async def conversation_ws(
                 await websocket.close(code=1011)
                 return
 
-        # Create or reuse a Conversation record so the full transcript is persisted
-        # to the same chat_history table used by text chats — this makes voice
-        # sessions visible & reviewable in the tutor chat sidebar.
-        # The frontend currently never sends conversation_id, so a new record is
-        # always created. The reuse path is kept for future API flexibility.
         conversation_id: int | None = None
+
         try:
             async with db_session() as db_conv:
-                # Reuse path: if a caller explicitly passes a valid conversation_id
-                # that belongs to this user, append to that conversation.
                 if (
                     not (lesson_practice or grammar_practice or situation_practice)
                     and isinstance(client_conversation_id_raw, (int, float))
                     and int(client_conversation_id_raw) > 0
                 ):
                     existing = await db_conv.get(ConversationModel, int(client_conversation_id_raw))
+
                     if (
                         existing
                         and existing.user_id == user_id
@@ -573,6 +572,7 @@ async def conversation_ws(
                         )
                     ):
                         conversation_id = existing.id
+
                 if conversation_id is None:
                     conv = ConversationModel(
                         user_id=user_id,
@@ -597,10 +597,12 @@ async def conversation_ws(
                         study_plan_id=study_plan_id_for_conv,
                         target_language=target_language,
                     )
+
                     db_conv.add(conv)
                     await db_conv.commit()
                     await db_conv.refresh(conv)
                     conversation_id = conv.id
+
         except Exception as exc:
             logger.error("[conversation] Failed to create conversation record: %s", exc)
             await websocket.send_json(
@@ -613,8 +615,8 @@ async def conversation_ws(
             await websocket.close(code=1011)
             return
 
-        # Fetch user memories filtered by study plan
         memories = []
+
         try:
             async with db_session() as db_mem:
                 memories = await get_user_memories(db_mem, user_id)
@@ -623,9 +625,11 @@ async def conversation_ws(
 
         max_duration = quota.max_duration
         duration_limit = quota.limit
+
         if freemium_ok and freemium_remaining_seconds <= max_duration:
             max_duration = freemium_remaining_seconds
             duration_limit = "freemium"
+
         logger.info(
             "[conversation] Session started — user=%s cefr=%s max_duration=%ss inactivity=%ss context_turns=%s",
             user_id,
@@ -634,6 +638,7 @@ async def conversation_ws(
             inactivity_timeout,
             len(valid_context) if valid_context else 0,
         )
+
         pipeline = ConversationPipeline(
             llm=llm_adapter,
             tts=tts_service,
@@ -664,20 +669,22 @@ async def conversation_ws(
             ),
             user_agent=websocket.headers.get("user-agent", ""),
         )
+
         pipeline._redis = redis
         pipeline._freemium_voice = freemium_ok
 
         try:
             if situation_practice:
                 await websocket.send_json({"type": "situation_started"})
+
             if freemium_situation:
-                # The source was admitted and its startup acknowledgement was sent successfully.
-                # Like other Redis freemium counters, successful work is recorded best-effort.
                 try:
                     await record_situation_usage(redis, user_id)
                 except Exception:
                     logger.exception("[conversation] Failed to record situation usage")
+
             await pipeline.run(websocket)
+
         except WebSocketDisconnect:
             logger.info("[conversation] WebSocketDisconnect — user=%s", user_id)
         except asyncio.CancelledError:
