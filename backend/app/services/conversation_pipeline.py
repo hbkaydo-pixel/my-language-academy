@@ -45,7 +45,7 @@ TTS_RETRY_DELAY_SECONDS = 0.2
 
 CONVERSATION_HISTORY_MESSAGE_LIMIT = 40
 
-WARNING_ADVANCE_SECONDS = 60  # How many seconds before timeout to send the warning
+WARNING_ADVANCE_SECONDS = 60
 
 
 def _build_conversation_system_prompt(
@@ -112,16 +112,15 @@ class ConversationPipeline:
         self._study_plan_id = study_plan_id
         self._user_agent = user_agent
         self._transcript_lock = asyncio.Lock()
-        # Build user context section
         _ctx_parts: list[str] = []
         if learning_goals:
             try:
-                import json as _json  # noqa: PLC0415
+                import json as _json
 
                 goals = _json.loads(learning_goals)
                 if isinstance(goals, list) and goals:
                     _ctx_parts.append(f"Learning goals: {', '.join(goals)}")
-            except ValueError, TypeError:
+            except (ValueError, TypeError):
                 pass
         if bio and bio.strip():
             _ctx_parts.append(f"About the student: {bio.strip()}")
@@ -149,13 +148,11 @@ class ConversationPipeline:
         self.max_duration = max_duration
         self._duration_limit = duration_limit
         self.inactivity_timeout = inactivity_timeout
-        self._redis: object | None = None  # injected after construction
+        self._redis: object | None = None
         self._recorded = False
         self._freemium_voice = False
         self._memory_tools_available = True
-
         self.current_task: asyncio.Task | None = None
-        # Pre-populate history from optional chat context
         if initial_context:
             self.history: list[dict] = [
                 {"role": m["role"], "content": m["content"]}
@@ -212,8 +209,6 @@ class ConversationPipeline:
             await asyncio.shield(send_task)
         except asyncio.CancelledError:
             try:
-                # A normal interruption still delivers a confirmed memory update,
-                # but its write cannot outlive the session's hard deadline.
                 async with asyncio.timeout_at(self._duration_deadline):
                     await send_task
             except Exception as exc:
@@ -361,11 +356,9 @@ class ConversationPipeline:
             if sentence:
                 chunks.append(sentence)
             start = idx + 1
-
         tail = text[start:].strip()
         if tail:
             chunks.append(tail)
-
         return [chunk for chunk in chunks if any(char.isalnum() for char in chunk)]
 
     async def _synthesize_and_send_response(
@@ -376,12 +369,10 @@ class ConversationPipeline:
         turn_id: int,
         transcript_payload: dict,
     ) -> tuple[int, int, bool, bool]:
-        """Synthesize ordered sentence chunks and send the transcript after first audio."""
         chunks_sent = 0
         audio_bytes_sent = 0
         transcript_sent = False
         send_aborted = False
-
         for idx, sentence in enumerate(self._split_tts_sentences(text), start=1):
             try:
                 audio = await self._synthesize_chunk(sentence)
@@ -395,7 +386,6 @@ class ConversationPipeline:
                     self._fmt_exc(exc),
                 )
                 continue
-
             send_ok = await self._safe_send_bytes(ws, audio)
             if not send_ok:
                 logger.warning(
@@ -404,14 +394,11 @@ class ConversationPipeline:
                 )
                 send_aborted = True
                 break
-
             chunks_sent += 1
             audio_bytes_sent += len(audio)
-
             if not transcript_sent:
                 await self._send_json(ws, transcript_payload)
                 transcript_sent = True
-
         if chunks_sent == 0 and not transcript_sent and not send_aborted:
             logger.warning(
                 "[pipeline] No TTS audio produced; publishing text-only transcript: turn_id=%s",
@@ -419,16 +406,13 @@ class ConversationPipeline:
             )
             await self._send_json(ws, transcript_payload)
             transcript_sent = True
-
         return chunks_sent, audio_bytes_sent, transcript_sent, send_aborted
 
     @staticmethod
     def _clean_sentence(raw_sentence: str) -> str:
-        """Normalize visible assistant text before synthesis."""
         return raw_sentence.strip()
 
     async def _greet(self, ws: WebSocket) -> None:
-        """Generate and stream an opening greeting from the assistant."""
         turn_id = self._next_turn_id()
         trigger = {
             "role": "user",
@@ -444,7 +428,6 @@ class ConversationPipeline:
             + self.history[-CONVERSATION_HISTORY_MESSAGE_LIMIT:]
             + [trigger]
         )
-
         try:
             full_response = ""
             llm_stream = await self.llm.chat(messages, stream=True)
@@ -455,7 +438,6 @@ class ConversationPipeline:
             if not clean_full_response:
                 return
             await self._send_status(ws, turn_id, "thinking")
-
             (
                 chunks_sent,
                 _audio_bytes,
@@ -475,7 +457,6 @@ class ConversationPipeline:
             )
             if send_aborted or not transcript_sent:
                 return
-
             self.history.append({"role": "assistant", "content": clean_full_response})
             self._pending_saves.append(
                 asyncio.create_task(self._save_message("assistant", clean_full_response))
@@ -494,7 +475,6 @@ class ConversationPipeline:
             self._reset_inactivity()
 
     async def run(self, ws: WebSocket) -> None:
-        """Main loop: starts timeout watchers then handles incoming messages."""
         logger.info("[pipeline] Conversation loop starting")
         deadline = asyncio.get_running_loop().time() + self.max_duration
         self._duration_deadline = deadline
@@ -524,7 +504,6 @@ class ConversationPipeline:
                 task.cancel()
             await self.cancel_current()
             await asyncio.gather(*self._timer_tasks, return_exceptions=True)
-
         if duration.expired():
             await self._end_at_duration_limit(ws)
 
@@ -569,7 +548,6 @@ class ConversationPipeline:
             len(audio_bytes),
             self._task_state(self.current_task),
         )
-        # Barge-in: cancel ongoing response if a new audio chunk arrives
         if self.current_task and not self.current_task.done():
             logger.info(
                 "[pipeline] Barge-in requested: canceling active turn before STT",
@@ -580,8 +558,6 @@ class ConversationPipeline:
         self.current_task = asyncio.create_task(self._process(audio_bytes, ws))
 
     async def _process(self, audio_bytes: bytes, ws: WebSocket) -> None:
-        # Turns are serialized by handle_audio. Only this turn owns additions
-        # beyond the snapshot; a cancelled greeting never owns initial context.
         history_start = len(self.history)
         try:
             await self._process_turn(audio_bytes, ws)
@@ -600,8 +576,6 @@ class ConversationPipeline:
         tts_chunks_sent = 0
         assistant_transcript_sent = False
         send_aborted = False
-
-        # 1. STT
         try:
             await self._send_status(ws, turn_id, "transcribing")
             stt_t0 = time.perf_counter()
@@ -635,13 +609,11 @@ class ConversationPipeline:
                 },
             )
             return
-
         user_text = user_text.strip()
         if not user_text:
             logger.info("[pipeline] Empty STT result — ignoring audio chunk")
             await self._send_status(ws, turn_id, "listening")
             return
-
         await self._send_json(
             ws,
             {
@@ -652,24 +624,17 @@ class ConversationPipeline:
                 "turn_id": turn_id,
             },
         )
-
-        # 2. Streaming LLM
         self.history.append({"role": "user", "content": user_text})
-        # NOTE: user message is intentionally saved *after* a successful turn
-        # (alongside the assistant reply) so no orphan rows are written on
-        # LLM failures or barge-in cancellations.
         await self._refresh_memory_prompt()
         messages = [{"role": "system", "content": self.system_prompt}] + self.history[
             -CONVERSATION_HISTORY_MESSAGE_LIMIT:
         ]
-
         full_response = ""
         clean_full_response = ""
         memory_updated = False
         llm_stream = None
         try:
             await self._send_status(ws, turn_id, "thinking")
-
             llm_t0 = time.perf_counter()
 
             async def execute_memory_tool(call):
@@ -722,7 +687,6 @@ class ConversationPipeline:
                 if memory_updated:
                     await self._send_memory_updated(ws, turn_id)
             llm_ms = (time.perf_counter() - llm_t0) * 1000
-
             clean_full_response = self._extract_speech_text(full_response)
             if clean_full_response:
                 tts_send_t0 = time.perf_counter()
@@ -766,9 +730,7 @@ class ConversationPipeline:
                 await self._send_status(ws, turn_id, "listening")
                 await self._send_json(ws, {"type": "turn_complete", "turn_id": turn_id})
                 return
-
             completed_at = datetime.now(UTC).replace(tzinfo=None)
-
         except asyncio.CancelledError:
             logger.warning(
                 "[pipeline] Turn cancelled before completion: turn_id=%s",
@@ -824,15 +786,12 @@ class ConversationPipeline:
                 if getattr(llm_stream, "tools_unsupported", False):
                     self._memory_tools_available = False
                 self._pending_saves.append(asyncio.create_task(self._save_usage(llm_stream)))
-
         self.history.append({"role": "assistant", "content": clean_full_response})
-        # Persist both sides of the turn together — only reached on success.
         self._pending_saves.append(
             asyncio.create_task(
                 self._save_turn(user_text, clean_full_response, completed_at=completed_at)
             )
         )
-
         logger.info("[pipeline] Turn complete — assistant: %r", clean_full_response[:120])
         logger.info(
             "pipeline_turn_metrics",
@@ -845,17 +804,9 @@ class ConversationPipeline:
             turn_total_ms=round((time.perf_counter() - turn_t0) * 1000, 1),
         )
         await self._send_status(ws, turn_id, "listening")
-
         await self._send_json(ws, {"type": "turn_complete", "turn_id": turn_id})
 
     async def _save_usage(self, stream: object) -> None:
-        """Persists token usage from an LLMStream to the DB.
-
-        Completely defensive — silently ignores any error, including:
-        - stream not being an LLMStream instance
-        - provider not returning usage (all fields None)
-        - DB connectivity issues
-        """
         if self._user_id is None:
             return
         try:
@@ -863,8 +814,7 @@ class ConversationPipeline:
                 return
             if stream.prompt_tokens is None and stream.completion_tokens is None:
                 return
-            # Lazy import to avoid circular imports
-            from app.models.llm_usage import LLMUsage  # noqa: PLC0415
+            from app.models.llm_usage import LLMUsage
 
             async with db_session() as db:
                 db.add(
@@ -884,7 +834,6 @@ class ConversationPipeline:
     async def _save_turn(
         self, user_text: str, assistant_text: str, *, completed_at: datetime
     ) -> None:
-        # Preserve transcript order even when background DB writes overlap turns.
         async with self._transcript_lock:
             response_id = await self._save_message(
                 "assistant", assistant_text, user_text=user_text, completed_at=completed_at
@@ -900,20 +849,14 @@ class ConversationPipeline:
         user_text: str | None = None,
         completed_at: datetime | None = None,
     ) -> int | None:
-        """Persists a conversation transcript message to chat_history.
-
-        Completely defensive — silently ignores any error.
-        The save is sent to the background via asyncio.create_task so it never
-        blocks the voice pipeline.
-        """
         if self._user_id is None or self._conversation_id is None:
             return
         try:
-            from sqlalchemy import update  # noqa: PLC0415
+            from sqlalchemy import update
 
-            from app.models.chat_history import ChatHistory  # noqa: PLC0415
-            from app.models.conversation import Conversation  # noqa: PLC0415
-            from app.services.progress_rewards import reward_conversation  # noqa: PLC0415
+            from app.models.chat_history import ChatHistory
+            from app.models.conversation import Conversation
+            from app.services.progress_rewards import reward_conversation
 
             completed_at = completed_at or datetime.now(UTC).replace(tzinfo=None)
             async with db_session() as db:
@@ -970,7 +913,6 @@ class ConversationPipeline:
                 logger.debug("[pipeline] cancel_current await failed: %s", self._fmt_exc(result))
 
     async def cleanup(self) -> None:
-        # Record actual session duration once, best-effort
         if not self._recorded:
             self._recorded = True
             elapsed = min(self.max_duration, int(time.monotonic() - self._session_start))
@@ -989,16 +931,11 @@ class ConversationPipeline:
         await self.cancel_current()
         for t in self._timer_tasks:
             t.cancel()
-        # Wait for any in-flight DB saves (transcripts, token usage) so they
-        # are not silently cancelled when the event loop shuts down the task.
         if self._pending_saves:
             await asyncio.gather(*self._pending_saves, return_exceptions=True)
         logger.debug("[pipeline] Cleanup complete")
 
-    # --- Timeout watchers ---
-
     async def _warn_before_deadline(self, ws: WebSocket, deadline: float) -> None:
-        """Notify the learner during the final minute without extending the session."""
         loop = asyncio.get_running_loop()
         warning_window = min(self.max_duration, WARNING_ADVANCE_SECONDS)
         warning_delay = deadline - loop.time() - warning_window
@@ -1038,14 +975,12 @@ class ConversationPipeline:
             logger.debug("[pipeline] WebSocket close timed out")
 
     async def _inactivity_watcher(self, ws: WebSocket) -> None:
-        """Closes session if user is silent for inactivity_timeout seconds."""
         while True:
-            await asyncio.sleep(5)  # check every 5 seconds
+            await asyncio.sleep(5)
             if self.current_task is not None and not self.current_task.done():
                 continue
             elapsed = time.monotonic() - self._last_activity
             remaining = self.inactivity_timeout - elapsed
-
             if 0 < remaining <= WARNING_ADVANCE_SECONDS and not self._inactivity_warning_sent:
                 self._inactivity_warning_sent = True
                 logger.info("[pipeline] Inactivity warning — %ds remaining", int(remaining))
@@ -1057,7 +992,6 @@ class ConversationPipeline:
                         "remaining_seconds": int(remaining),
                     },
                 )
-
             if elapsed >= self.inactivity_timeout:
                 logger.info("[pipeline] Session ended by inactivity (elapsed %.0fs)", elapsed)
                 await self._send_json(ws, {"type": "session_end", "reason": "inactivity"})
