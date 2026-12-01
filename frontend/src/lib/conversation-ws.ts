@@ -1,8 +1,15 @@
 /**
  * Builds the WebSocket URL for the /ws/conversation endpoint.
  *
- * The backend WebSocket route is NOT covered by Next.js rewrites.
- * The browser connects directly to the backend using NEXT_PUBLIC_API_URL.
+ * The backend WebSocket route is NOT covered by Next.js rewrites (which only
+ * handle HTTP). The browser connects directly to the backend using
+ * NEXT_PUBLIC_API_URL.
+ *
+ * Rules:
+ *  - If NEXT_PUBLIC_API_URL is set (e.g. "https://api.example.com"), replace
+ *    the http(s) scheme with ws(s) and append the path.
+ *  - If NEXT_PUBLIC_API_URL is empty (same-origin / Traefik fronting both),
+ *    derive the WS base from window.location.
  */
 export function buildConversationWsUrl(): string {
   const base = (process.env.NEXT_PUBLIC_API_URL ?? '')
@@ -10,10 +17,11 @@ export function buildConversationWsUrl(): string {
     .replace(/\/+$/, '')
 
   let wsBase: string
-
   if (base) {
+    // e.g. "https://api.example.com" → "wss://api.example.com"
     wsBase = base.replace(/^http/, 'ws')
   } else {
+    // Same origin — derive from window.location
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
     wsBase = `${proto}//${window.location.host}`
   }
@@ -21,7 +29,7 @@ export function buildConversationWsUrl(): string {
   return `${wsBase}/ws/conversation`
 }
 
-// ─── Incoming and outgoing WS message types ──────────────────────────────────
+// ─── Incoming WS message types ───────────────────────────────────────────────
 
 export interface TranscriptMessage {
   type: 'transcript'
@@ -34,10 +42,6 @@ export interface TranscriptMessage {
 export interface BargeInMessage {
   type: 'barge_in'
   turn_id?: number
-}
-
-export interface InterruptMessage {
-  type: 'interrupt'
 }
 
 export interface SessionWarningMessage {
@@ -95,8 +99,6 @@ export type WsMessage =
   | MemoryUpdatedMessage
   | TurnCompleteMessage
   | SituationStartedMessage
-
-export type WsOutgoingMessage = InterruptMessage
 
 // ─── Chat context passed from tutor chat to voice session ────────────────────
 
