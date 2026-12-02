@@ -136,7 +136,7 @@ export function createAudioQueue(
       }
     }
 
-    if (generationToken !== generation || ctx.state === 'closed') return
+    if (generationToken !== generation) return
 
     let decoded: AudioBuffer
 
